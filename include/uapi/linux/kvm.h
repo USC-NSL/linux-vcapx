@@ -1044,6 +1044,24 @@ struct kvm_ppc_resize_hpt {
 #define KVM_EXEC_CMD_SWITCH		1U
 #define KVM_EXEC_CMD_RELEASE		2U
 
+/*
+ * PIO_WRITE_GATE: the switch waits at the command-ring head until its
+ * expected-current capsule executes the output that gate_port, gate_width and
+ * gate_value name, then applies.  The capsule's registration decides what
+ * happens to that output.  If the capsule registered it as a consumed output
+ * (KVM_EXEC_SET_CONSUMED_OUTPUT, without ENTRY_SCOPED), KVM completes it and
+ * the capsule waits at a boundary owing nothing; reserved is then the capsule
+ * boundary epoch the output must follow, and a command published after the
+ * capsule already waits at such an output applies at once.  This needs only
+ * KVM_EXEC_FEATURE_CONSUMED_OUTPUT.  Otherwise the output is published as an
+ * asynchronous PIO request that the source still owes (output-gated handoff),
+ * reserved must be zero, and the command needs KVM_EXEC_FEATURE_PIO_WRITE_GATE.
+ * With GUARDED_TARGET and SET_ENTRY or CONTINUE_ENTRY, reserved is instead the
+ * target's guard and no epoch is named: the command applies at the named
+ * output its source waits at, however long ago it was reached.  A gate is a
+ * SWITCH away from its expected-current capsule; it is rejected on a capsule
+ * whose outputs are entry scoped.  Bit 6 is reserved.
+ */
 #define KVM_EXEC_CMD_F_PIO_WRITE_GATE	(1U << 0)
 /* GUARDED_TARGET interprets command.reserved as the expected boundary epoch. */
 #define KVM_EXEC_CMD_F_GUARDED_TARGET	(1U << 1)
@@ -1057,18 +1075,6 @@ struct kvm_ppc_resize_hpt {
  * scope an ordinary command is never held.
  */
 #define KVM_EXEC_CMD_F_SKIP_CONSUMED_OUTPUT	(1U << 4)
-/*
- * The command applies when its expected-current capsule consumes the output
- * that gate_port, gate_width and gate_value name, after the capsule boundary
- * epoch in reserved.  Published after the capsule already waits at such an
- * output, it applies at once.  The output must be registered for that capsule
- * without ENTRY_SCOPED.  It may also carry GUARDED_TARGET with SET_ENTRY or
- * CONTINUE_ENTRY; reserved is then the target's guard and no epoch is named:
- * the command applies at the named output its source waits at, however long
- * ago it was consumed.  Mutually exclusive with PIO_WRITE_GATE,
- * SKIP_CONSUMED_OUTPUT and RESUME_HALT.
- */
-#define KVM_EXEC_CMD_F_AT_CONSUMED_OUTPUT	(1U << 6)
 /* RESUME_HALT: reserved names the target's exact HLT exit sequence.
  * No interrupt is injected. Mutually exclusive with every other command flag.
  */
@@ -1098,11 +1104,12 @@ struct kvm_ppc_resize_hpt {
  * which a SET_ENTRY command opens and the next consumed output closes, and
  * every command naming the capsule waits for that output while the scope is
  * open.  Requires ENTRY_STATE_X86.  Without it an output is consumed whenever
- * the capsule executes it and only AT_CONSUMED_OUTPUT commands wait for it.
- * All registrations of one capsule carry the same choice.
+ * the capsule executes it and only PIO_WRITE_GATE commands naming it wait for
+ * it.  All registrations of one capsule carry the same choice.
  *
- * Deprecated: publish each queued entry with AT_CONSUMED_OUTPUT instead, which
- * holds exactly the commands that ask for it.  Kept until its users are gone.
+ * Deprecated: publish each queued entry as a PIO_WRITE_GATE command naming the
+ * output instead, which holds exactly the commands that ask for it.  Kept
+ * until its users are gone.
  */
 #define KVM_EXEC_CONSUMED_OUTPUT_ENTRY_SCOPED	(1U << 2)
 #define KVM_EXEC_CONSUMED_STATUS_F_REGISTERED (1U << 0)
