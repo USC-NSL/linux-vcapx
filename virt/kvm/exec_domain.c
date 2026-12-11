@@ -555,19 +555,6 @@ static int kvm_exec_named_consumed_output(struct kvm_exec_capsule *capsule,
 }
 
 /*
- * A gated command waits for one exact output of its expected-current capsule.
- * The capsule's registration, not the command, says what happens to that
- * output: a consumed output is completed by KVM and the command applies at the
- * consumption; any other output is published as an asynchronous PIO request
- * and the command applies at the publication (output-gated handoff).
- */
-static bool kvm_exec_gate_consumed(struct kvm_exec_capsule *source,
-				   const struct kvm_exec_command *command)
-{
-	return kvm_exec_named_consumed_output(source, command) >= 0;
-}
-
-/*
  * A published-output gate may name an epoch only as its target's guard, and
  * never against a source whose outputs are consumed only inside an entry
  * scope: that scope already holds every command naming the source.
@@ -594,19 +581,74 @@ static u64 kvm_exec_at_output_epoch(const struct kvm_exec_command *command)
 }
 
 /*
- * A gate on a consumed output applies only while its expected-current capsule
- * waits at the output the command names, consumed after the capsule boundary
- * epoch the command carries.  An output consumed at or before that epoch, or
- * another registered output, never satisfies it.
+ * A gated command waits for one exact output of its expected-current capsule.
+ * The capsule's registration, not the command, says what happens to that
+ * output: a consumed output is completed by KVM and the command applies at the
+ * consumption; any other output is published as an asynchronous PIO request
+ * and the command applies at the publication (output-gated handoff).
  */
-static bool kvm_exec_at_named_output(struct kvm_exec_capsule *capsule,
-				     const struct kvm_exec_command *command)
+enum kvm_exec_gate_output {
+	KVM_EXEC_GATE_PUBLISHED,
+	KVM_EXEC_GATE_NOT_CONSUMED,
+	KVM_EXEC_GATE_CONSUMED,
+};
+
+/*
+ * Classify a gated command's output with one lookup.  A gate on a consumed
+ * output is satisfied only while the capsule waits at the output the command
+ * names, consumed after the capsule boundary epoch the command carries.  An
+ * output consumed at or before that epoch, or another registered output,
+ * never satisfies it.
+ */
+static enum kvm_exec_gate_output
+kvm_exec_gate_output(struct kvm_exec_capsule *capsule,
+		     const struct kvm_exec_command *command)
 {
+	struct kvm_exec_portable_state *portable;
 	int named = kvm_exec_named_consumed_output(capsule, command);
 
-	return named >= 0 && capsule->portable->at_consumed_output &&
-	       capsule->portable->consumed_index == named &&
-	       capsule->portable->consumed_epoch > kvm_exec_at_output_epoch(command);
+	if (named < 0)
+		return KVM_EXEC_GATE_PUBLISHED;
+	portable = capsule->portable;
+	return portable->at_consumed_output && portable->consumed_index == named &&
+	       portable->consumed_epoch > kvm_exec_at_output_epoch(command) ?
+	       KVM_EXEC_GATE_CONSUMED : KVM_EXEC_GATE_NOT_CONSUMED;
+}
+
+/*
+ * Whether a gate still waits: on a consumed output not yet reached, or as a
+ * valid gate on a published output.
+ */
+static bool kvm_exec_gate_waits(struct kvm_exec_domain *domain,
+				struct kvm_exec_capsule *source,
+				const struct kvm_exec_command *command)
+{
+	switch (kvm_exec_gate_output(source, command)) {
+	case KVM_EXEC_GATE_PUBLISHED:
+		return kvm_exec_published_gate_valid(domain, source, command);
+	case KVM_EXEC_GATE_NOT_CONSUMED:
+		return true;
+	default:
+		return false;
+	}
+}
+
+/*
+ * Whether the consumer may apply a gate: its source waits at the consumed
+ * output, or it is a valid gate on a published output.
+ */
+static bool kvm_exec_gate_applies(struct kvm_exec_domain *domain,
+				  struct kvm_exec_capsule *source,
+				  const struct kvm_exec_command *command)
+{
+	switch (kvm_exec_gate_output(source, command)) {
+	case KVM_EXEC_GATE_PUBLISHED:
+		return kvm_exec_published_gate_valid(domain, source, command);
+	case KVM_EXEC_GATE_CONSUMED:
+		return true;
+	default:
+		return false;
+	}
 }
 
 /* Wake the capsule's end waiter after a lifecycle change ends its wait. */
@@ -2632,7 +2674,7 @@ kvm_exec_async_handoff_command(struct kvm_exec_executor *executor,
 			       struct kvm_exec_capsule *source,
 			       const struct kvm_exec_command *command)
 {
-	return source && !kvm_exec_gate_consumed(source, command) &&
+	return source &&
 	       (executor->domain->negotiated_features &
 		KVM_EXEC_FEATURE_ASYNC_PIO_HANDOFF) &&
 	       source->exit.reason == KVM_EXIT_IO &&
@@ -2643,7 +2685,8 @@ kvm_exec_async_handoff_command(struct kvm_exec_executor *executor,
 	       command->expected_current_generation ==
 			source->lifecycle_generation &&
 	       command->target_capsule_id != source->capsule_id &&
-	       kvm_exec_pio_gate_matches(source, command);
+	       kvm_exec_pio_gate_matches(source, command) &&
+	       kvm_exec_gate_output(source, command) == KVM_EXEC_GATE_PUBLISHED;
 }
 
 #define KVM_EXEC_HANDOFF_NONE	0
@@ -2694,12 +2737,9 @@ static int kvm_exec_async_handoff_ready(struct kvm_exec_executor *executor)
 	else if ((command.flags & KVM_EXEC_CMD_F_PIO_WRITE_GATE) && source &&
 		 source->capsule_id == command.expected_current_id &&
 		 source->lifecycle_generation ==
-			command.expected_current_generation &&
-		 (kvm_exec_gate_consumed(source, &command) ?
-		  /* Armed until its output is consumed; the consumer then applies it. */
-		  !kvm_exec_at_named_output(source, &command) :
-		  kvm_exec_published_gate_valid(domain, source, &command)))
-		readiness = KVM_EXEC_HANDOFF_ARMED;
+			command.expected_current_generation)
+		readiness = kvm_exec_gate_waits(domain, source, &command) ?
+			    KVM_EXEC_HANDOFF_ARMED : KVM_EXEC_HANDOFF_NONE;
 	else
 		readiness = KVM_EXEC_HANDOFF_NONE;
 	mutex_unlock(&domain->lock);
@@ -3749,13 +3789,9 @@ kvm_exec_dispatch_gate_unsatisfied(struct kvm_exec_executor *executor,
 				      command->expected_current_id &&
 			      current_capsule->lifecycle_generation ==
 				      command->expected_current_generation &&
-			      (kvm_exec_gate_consumed(current_capsule, command) ?
-			       !kvm_exec_at_named_output(current_capsule, command) :
-			       kvm_exec_published_gate_valid(domain, current_capsule,
-							     command) &&
-			       !kvm_exec_async_handoff_command(executor,
-							       current_capsule,
-							       command));
+			      kvm_exec_gate_waits(domain, current_capsule, command) &&
+			      !kvm_exec_async_handoff_command(executor, current_capsule,
+							      command);
 	else
 		unsatisfied = kvm_exec_entry_scope_holds(current_capsule, command);
 	mutex_unlock(&domain->lock);
@@ -3857,9 +3893,7 @@ kvm_exec_dispatch_consume(struct kvm_exec_executor *executor,
 		goto terminal_locked;
 	}
 	if ((command.flags & KVM_EXEC_CMD_F_PIO_WRITE_GATE) &&
-	    (kvm_exec_gate_consumed(current_capsule, &command) ?
-	     !kvm_exec_at_named_output(current_capsule, &command) :
-	     !kvm_exec_published_gate_valid(domain, current_capsule, &command))) {
+	    !kvm_exec_gate_applies(domain, current_capsule, &command)) {
 		/* A consumed output not yet reached, or an invalid published gate. */
 		status = KVM_EXEC_COMPLETE_REJECTED;
 		goto terminal_locked;
