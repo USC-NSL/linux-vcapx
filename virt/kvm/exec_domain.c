@@ -246,25 +246,40 @@ struct kvm_exec_capsule {
 	struct kvm_exec_portable_state *portable;
 };
 
+/*
+ * Fields are grouped by writer, each group on its own cache lines: a thread
+ * that wakes the dispatcher reads the first group on every kick, and must not
+ * miss on it because the dispatcher wrote a neighbouring word.
+ */
 struct kvm_exec_executor {
+	/* Fixed after creation, apart from the lifetime count and list links. */
 	struct kref kref;
+	u32 requested_cpu;
+	u32 flags;
+	bool listed;
 	struct kvm_exec_domain *domain;
-	/* Published with rcu_assign_pointer() under domain->lock. */
-	struct kvm_exec_capsule __rcu *current_capsule;
 	void *dispatch_region;
+	u64 generation;
+	u64 cookie;
 	struct list_head node;
+
+	/* Written by threads that kick or wake the dispatcher. */
+	wait_queue_head_t dispatch_wait ____cacheline_aligned_in_smp;
+	atomic64_t kick_epoch;
+	atomic64_t return_kick_epoch;
+	/* Boundary returns: honored where no selected entry waits to enter. */
+	atomic64_t boundary_return_epoch;
+
+	/* Written by the dispatcher. */
 	/* Serializes commands submitted through this executor fd. */
-	struct mutex run_lock;
+	struct mutex run_lock ____cacheline_aligned_in_smp;
 	/* Serializes cancellation against the command apply point. */
 	spinlock_t dispatch_lock;
 	/* Protects the exact interrupt request independently of domain->lock. */
 	spinlock_t interrupt_lock;
-	wait_queue_head_t dispatch_wait;
-	atomic64_t kick_epoch;
-	atomic64_t return_kick_epoch;
+	/* Published with rcu_assign_pointer() under domain->lock. */
+	struct kvm_exec_capsule __rcu *current_capsule;
 	u64 consumed_return_kick_epoch;
-	/* Boundary returns: honored where no selected entry waits to enter. */
-	atomic64_t boundary_return_epoch;
 	u64 consumed_boundary_return_epoch;
 	/* BOUNDARY_REQUEST: the header counter value last honored. */
 	u64 consumed_boundary_request;
@@ -342,14 +357,9 @@ struct kvm_exec_executor {
 	bool pending_interrupt_arch_queued;
 	u64 retained_halt_capsule_id;
 	u64 retained_halt_lifecycle_generation;
-	u64 generation;
-	u64 cookie;
 	u64 last_request_sequence;
-	u32 requested_cpu;
 	u32 last_interrupt_notification_cpu;
-	u32 flags;
 	bool pending_interrupt_handler_observed;
-	bool listed;
 	/*
 	 * WAIT_CONTINUE: wait_wake_sequence at the current capsule's previous
 	 * wait boundary or selection. Written under the domain lock; the poll
@@ -390,30 +400,36 @@ struct kvm_exec_notification_runner {
 };
 
 struct kvm_exec_domain {
+	/*
+	 * Read by every ioctl and dispatcher pass; written only by creation,
+	 * configuration and lifecycle changes.  Keep words that a running
+	 * dispatcher writes out of this group.
+	 */
 	struct kref kref;
+	u32 interrupt_delivery;
 	struct mm_struct *mm;
 	const struct cred *cred;
-	/* Protects object maps, ownership, lifecycle state, and counts. */
-	struct mutex lock;
-	struct xarray capsules;
-	struct list_head executors;
-	wait_queue_head_t drain_wait;
-	atomic_t active_runs;
 	u64 generation;
 	u64 negotiated_features;
-	u32 interrupt_delivery;
 	u32 max_capsules;
 	u32 max_executors;
-	u32 nr_capsule_slots;
-	u32 nr_attached;
-	u32 nr_executors;
 	struct kvm_exec_notification_runner *notification_runner;
 	bool interrupt_delivery_configured;
 	bool paused;
 	bool stopping;
+	u32 control_stride;
 	void *control_region;
 	size_t control_region_size;
-	u32 control_stride;
+
+	/* Protects object maps, ownership, lifecycle state, and counts. */
+	struct mutex lock ____cacheline_aligned_in_smp;
+	struct xarray capsules;
+	struct list_head executors;
+	u32 nr_capsule_slots;
+	u32 nr_attached;
+	u32 nr_executors;
+	atomic_t active_runs;
+	wait_queue_head_t drain_wait;
 };
 
 /*
